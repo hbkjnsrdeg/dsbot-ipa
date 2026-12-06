@@ -28,6 +28,11 @@ export function readableError(message: unknown): string {
   if (/HOST_OFFLINE|not listening/i.test(text)) return 'The computer is not answering on this network yet.'
   if (/SESSION_QUERY_SESSION_NOT_FOUND|session\/not-found/i.test(text)) return 'This chat is no longer on the computer.'
   if (/link\/offline|not connected/i.test(text)) return 'Not connected to the computer.'
+  // The computer could not work out where the chat ends, so it read nothing at all: an
+  // empty screen is the one thing a user cannot act on.
+  if (/history\/tail-unavailable|could not work out where this chat ends/i.test(text)) {
+    return 'The computer could not find where this chat ends, so nothing could be shown. Try again.'
+  }
   // A failure inside the app itself (not the computer's answer): say so plainly, and keep
   // the original line in Settings → Connection & diagnostics where it can be acted on.
   if (/cannot read propert|is not a function|undefined is not an object|of undefined|of null/i.test(text)) {

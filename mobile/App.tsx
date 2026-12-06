@@ -249,7 +249,11 @@ function Boot({ lang }: { lang?: string }) {
   return <ComputersCtx.Provider value={actions}><Linked computer={computer} identity={identity} lang={lang} openLink={openLink} onOpenLinkHandled={clearOpenLink} /></ComputersCtx.Provider>
 }
 
-export default function App() {
+// The boundary sits outside every hook App() calls: a failure in the language or theme read,
+// in the status bar or in a provider used to happen before any boundary existed, so the
+// release build closed with nothing recorded. ThemeContext's default palette is enough to
+// draw the fallback, so no provider is needed above it.
+function AppShell() {
   const dark = useDark()
   const lang = useLang()
   const rootTheme = useMemo(() => ({ dark, p: palette(dark) }), [dark])
@@ -265,5 +269,13 @@ export default function App() {
         <StatusBar style={dark ? 'light' : 'dark'} />
       </SafeAreaProvider>
     </GestureHandlerRootView>
+  )
+}
+
+export default function App() {
+  return (
+    <ErrorBoundary>
+      <AppShell />
+    </ErrorBoundary>
   )
 }

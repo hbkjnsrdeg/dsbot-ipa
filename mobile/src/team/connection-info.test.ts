@@ -21,6 +21,18 @@ test('a validation failure becomes something to do about it', () => {
   assert.equal(readableError(''), '')
 })
 
+test('a chat whose end the computer cannot find says so, not blank', () => {
+  for (const text of [
+    'history/tail-unavailable: The computer could not work out where this chat ends',
+    'The computer could not work out where this chat ends',
+  ]) {
+    const line = readableError(text)
+    assert.match(line, /could not find where this chat ends/)
+    assert.match(line, /Try again/)
+    assert.doesNotMatch(line, /tail-unavailable|work out where/)
+  }
+})
+
 test('another rejected request keeps the computer own words', () => {
   // Only a page cursor means the computer build is behind; a bare bad request must
   // reach the reader, or the reason for a failure disappears behind advice.
