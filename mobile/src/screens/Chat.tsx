@@ -251,14 +251,16 @@ export function ChatView({ bot, room, agent, focus, focusToken, header, onMissin
     const gen = ++generation.current
     const kept = pages.get(chatKey)
     setPageState({ key: chatKey, page: kept?.page ?? null, older: kept?.older ?? [] })
-    history.current = createChatHistory(kept?.cursor, room === undefined ? undefined : roomHeadPart(kept?.page.cursor))
+    history.current = createChatHistory(kept?.cursor, room === undefined ? undefined : roomHeadPart(kept?.page?.cursor))
     shownSession.current = kept?.page?.sessionId
     setLoadingOlder(false)
     setGone(false)
     const saved = scrollOffsets.get(chatKey) ?? 0
     offsetRef.current = saved
     restoredForRef.current = null
-    prevPageItemsLenRef.current = kept?.page?.items.length ?? 0
+    // `items.length` on a restored cache entry with no list threw here before the first
+    // read arrived; the floor is zero rather than a crash.
+    prevPageItemsLenRef.current = kept?.page?.items?.length ?? 0
     setAwayFromLatest(saved > 600)
     setUnreadBelow(0)
     let timer: ReturnType<typeof setTimeout> | undefined
@@ -271,7 +273,7 @@ export function ChatView({ bot, room, agent, focus, focusToken, header, onMissin
   }, [refresh, chatKey])
 
   // Track newly appended messages while scrolled up reading history.
-  const latestItemsLen = page?.items.length ?? 0
+  const latestItemsLen = page?.items?.length ?? 0
   useEffect(() => {
     const prev = prevPageItemsLenRef.current
     if (prev > 0 && latestItemsLen > prev && awayFromLatest) {

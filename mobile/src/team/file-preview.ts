@@ -2,6 +2,7 @@ import { Unzip, UnzipInflate, strFromU8 } from 'fflate'
 import { DomUtils, parseDocument } from 'htmlparser2'
 import { marked } from 'marked'
 import { fileChunks } from '../../../ds-bot/src/shared/file-chunks.js'
+import { chunkBytes } from './chunk.ts'
 import { acquireTransferHold } from './transfer-hold.ts'
 
 export interface FileRef { name: string; bytes?: number; description?: string; sessionId?: string; attachmentId?: string; seq?: number; index?: number }
@@ -18,6 +19,16 @@ export class PreviewError extends Error {
     super(kind === 'too-large' ? TOO_LARGE : UNREADABLE)
     this.name = 'PreviewError'
     this.kind = kind
+  }
+}
+
+// A chunk that arrives without bytes is unreadable here, not a TypeError: without this the
+// size check threw at `data.length` and the join failed again on the missing entry.
+export function previewBytes(part: unknown): Uint8Array {
+  try {
+    return chunkBytes(part)
+  } catch {
+    throw new PreviewError('unreadable')
   }
 }
 
@@ -189,9 +200,10 @@ export async function readFilePreview(call: (endpoint: string, payload: object) 
   try {
     for await (const part of fileChunks(call, fileTarget(file, sessionId))) {
       if (signal.aborted) throw new PreviewError('unreadable')
-      size += part.data.length
+      const data = previewBytes(part)
+      size += data.length
       if (part.size > limit || size > limit) throw new PreviewError('too-large')
-      chunks.push(part.data)
+      chunks.push(data)
     }
   } finally {
     releaseHold()

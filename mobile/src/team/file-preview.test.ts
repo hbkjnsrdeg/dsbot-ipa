@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { strToU8, zipSync } from 'fflate'
-import { PreviewError, previewFormat, readFilePreview, type FileRef } from './file-preview.ts'
+import { PreviewError, previewBytes, previewFormat, readFilePreview, type FileRef } from './file-preview.ts'
 
 function preview(file: FileRef, data: string | Uint8Array, requests: object[] = []) {
   const bytes = typeof data === 'string' ? strToU8(data) : data
@@ -13,6 +13,19 @@ function preview(file: FileRef, data: string | Uint8Array, requests: object[] = 
     return { bytes: Buffer.from(bytes.subarray(offset, nextOffset)).toString('base64'), nextOffset, size: bytes.length, version: 'v1', done: nextOffset === bytes.length }
   }, file, 'current-part', new AbortController().signal)
 }
+
+test('a preview chunk without bytes is unreadable rather than an undefined length', () => {
+  for (const part of [{}, { data: undefined }, { data: null }, null, undefined, { data: 'not-bytes' }, { data: {} }]) {
+    assert.throws(() => previewBytes(part), (error: unknown) => {
+      assert.ok(error instanceof PreviewError)
+      assert.equal(error.kind, 'unreadable')
+      assert.doesNotMatch(String((error as Error).message), /Cannot read propert|of undefined/)
+      return true
+    })
+  }
+  const bytes = new Uint8Array([7, 8, 9])
+  assert.equal(previewBytes({ data: bytes }), bytes)
+})
 
 test('Markdown previews use exact presented-file coordinates and render heading, lists and code', async () => {
   const requests: object[] = []

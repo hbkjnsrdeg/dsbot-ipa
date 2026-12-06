@@ -1,4 +1,5 @@
 import { fileChunks } from '../../../ds-bot/src/shared/file-chunks.js'
+import { chunkBytes } from './chunk.ts'
 import { acquireTransferHold } from './transfer-hold.ts'
 
 export async function downloadFile(call: (endpoint: string, payload: object) => Promise<unknown>, target: object) {
@@ -13,7 +14,9 @@ export async function downloadFile(call: (endpoint: string, payload: object) => 
         if (name === '.' || name === '..') name = 'file'
         mime = part.mime || mime
       }
-      chunks.push(new Uint8Array(part.data))
+      // Guarded like the native save: `new Uint8Array(undefined)` silently makes an empty
+      // chunk, so the download finished with a truncated file and no error at all.
+      chunks.push(new Uint8Array(chunkBytes(part)))
     }
     return { uri: URL.createObjectURL(new Blob(chunks, { type: mime })), name, mime }
   } finally {
