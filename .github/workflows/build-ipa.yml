@@ -1,0 +1,117 @@
+name: Build unsigned iOS IPA (TrollStore)
+
+# 出无签名 .ipa，给越狱机（TrollStore / AppSync）直装。
+# 不需要 Apple 账号、Team ID、证书、App Store Connect 密钥，不读任何 secret。
+#
+# 两处来源合并：
+#   1) 本仓 .github/workflows/package.yml:249-307 的 mobile-ios job —— 官方无签名 iOS 构建流程
+#      （LANG=en_US.UTF-8 / npm ci --prefix ../link / expo prebuild / pod install）
+#   2) 我们自己的 work/dshhub/ipa-shell/.github/workflows/build-ipa.yml —— 无签名 xcodebuild
+#      参数、Payload 打包、upload-artifact 结构（它用 xcodegen 建 Swift 壳，这里换成 expo prebuild）
+on:
+  workflow_dispatch:
+    inputs:
+      ldid:
+        description: "跑一遍 ldid 假签名（TrollStore 更稳）"
+        type: boolean
+        default: true
+
+jobs:
+  ios-ipa:
+    name: Unsigned device IPA
+    runs-on: macos-latest
+    timeout-minutes: 60
+    env:
+      # CocoaPods 按 UTF-8 归一化路径；C locale 会让 pod install 失败（package.yml:256 同款）。
+      LANG: en_US.UTF-8
+    defaults:
+      run:
+        shell: bash
+        working-directory: mobile
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Show toolchain
+        run: |
+          xcodebuild -version
+          sw_vers
+          node -v
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: |
+            mobile/package-lock.json
+            link/package-lock.json
+
+      # app 直接 import ../link 的 TS 源码，那边有自己的依赖。
+      - name: Install the phone link's packages
+        run: npm ci --no-fund --no-audit --prefix ../link
+      - run: npm ci --no-fund --no-audit
+
+      # ios/ 是生成物，不提交；与 mobile/scripts/ios-archive.sh 同一个 prebuild。
+      - name: Generate the iOS project
+        run: npx expo prebuild --platform ios --no-install
+
+      - name: Install CocoaPods
+        working-directory: mobile/ios
+        run: pod install
+
+      # 与官方 job 唯一的区别：iphoneos + Release，产出真机 arm64 包。
+      - name: Build for device (unsigned, Release)
+        working-directory: mobile/ios
+        run: |
+          set -o pipefail
+          xcodebuild -workspace DSBot.xcworkspace -scheme DSBot \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            CODE_SIGN_ENTITLEMENTS="" \
+            DEVELOPMENT_TEAM="" \
+            ONLY_ACTIVE_ARCH=NO \
+            ARCHS=arm64 \
+            build | tail -60
+
+      - name: Verify arch and minimum iOS
+        working-directory: mobile/ios
+        run: |
+          APP=build/Build/Products/Release-iphoneos/DSBot.app
+          test -d "$APP" || { echo "::error::DSBot.app not found"; exit 1; }
+          lipo -info "$APP/DSBot"
+          lipo -info "$APP/DSBot" | grep -q arm64 || { echo "::error::no arm64 slice"; exit 1; }
+          /usr/libexec/PlistBuddy -c 'Print :MinimumOSVersion' "$APP/Info.plist" || true
+          /usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$APP/Info.plist" || true
+
+      # TrollStore 自己也会 ldid，先做一遍更稳；不需要可关掉。
+      # 失败不挡出包：TrollStore 装的时候自己也会 ldid（README:5 "any IPA"）
+      - name: ldid fake-sign (optional, never blocks)
+        if: ${{ inputs.ldid }}
+        continue-on-error: true
+        working-directory: mobile/ios
+        run: |
+          brew install ldid
+          APP=build/Build/Products/Release-iphoneos/DSBot.app
+          ldid -S "$APP/DSBot"
+          ldid -e "$APP/DSBot" | head -20 || true
+
+      - name: Package IPA
+        working-directory: mobile/ios
+        run: |
+          APP=build/Build/Products/Release-iphoneos/DSBot.app
+          OUT=out                      # 放在 DerivedData 外面，别和缓存混一起
+          rm -rf "$OUT"; mkdir -p "$OUT/Payload"
+          cp -R "$APP" "$OUT/Payload/"
+          (cd "$OUT" && zip -qry DSBot-unsigned.ipa Payload)
+          ls -lh "$OUT/DSBot-unsigned.ipa"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: DSBot-unsigned-ipa
+          path: mobile/ios/out/DSBot-unsigned.ipa
+          if-no-files-found: error
+          retention-days: 14

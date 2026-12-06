@@ -1,0 +1,940 @@
+// Retired per-Bot background task sub-sessions and live foreground handoff (#2808).
+//
+// DS Bot returns to the #783 principle: every Bot has one continuous conversation,
+// slow shell commands continue as DSH native background jobs (`backgroundAfterSec`),
+// and parallel work runs across multiple Bots (`delegate_work` queues cleanly when a
+// target Bot is busy rather than spawning hidden `bot-handoff` sub-sessions).
+//
+// This module retains only:
+// 1. Send-admission & flush-barrier idempotency helpers used by `channel.js` and `im/index.js`.
+// 2. Safe startup retirement of legacy active `bot.tasks[]` and `task:*` coordination rows
+//    so teams upgrading from v0.3.9–v0.4.3 never stall or lose historical chat segments.
+// 3. Explicit `bot/unsupported` rejections for retired endpoints (`bot-move-to-background`, etc.).
+import { rmSync } from 'node:fs'
+import { join } from 'node:path'
+import { HISTORY_TIMEOUT_MS, SOURCE_KIND } from './constants.js'
+
+const TERMINAL_TASK_STATUSES = new Set(['done', 'completed', 'cancelled', 'failed', 'interrupted', 'stopped'])
+const MAX_INSPECTED_SESSIONS = 128
+const MAX_SETTLED_TASKS = 50
+const MAX_ARCHIVED_TASK_FALLBACK = 2000
+
+const retiredError = (message = 'Per-Bot background task sessions have been retired. Queue your message or delegate to another Bot.') =>
+  Object.assign(new Error(message), { code: 'bot/unsupported' })
+
+export function install(rt) {
+  const { ctx, state } = rt
+  let disposed = false
+  const admittedRpcIds = new Map() // sessionId -> Set<rpcId>
+  const admittedLogicalRpcIds = new Map() // ownerKey -> Map<rpcId, { sessionId, durable }>
+  const inspectedSettledSessionRpcIds = new Map() // immutable sessionId -> Set<rpcId>
+
+  ctx.effect?.(() => () => {
+    disposed = true
+    stopRetiringTasks()
+    admittedRpcIds.clear()
+    admittedLogicalRpcIds.clear()
+    inspectedSettledSessionRpcIds.clear()
+    archivedTaskSessions.clear()
+  }, 'ds-bot: retired bot-tasks cleanup')
+
+  const isLocalCliBot = (bot, session) => {
+    const ref = bot?.model ?? bot?.appliedModel ?? rt.cachedDefault?.()
+    if (rt.localAgentBadge?.(ref) !== undefined || rt.isLocalAgentRef?.(ref) === true) return true
+    const provider = session?.requestHeader?.()?.config?.provider
+    return provider !== undefined && rt.isLocalAgentRoute?.(provider) === true
+  }
+
+  const isLocalCliSession = (sessionId) => {
+    if (sessionId === undefined) return false
+    const botId = rt.chatOwners.get(sessionId) ?? rt.groupOwners.get(sessionId)?.botId ?? rt.taskOwners?.get(sessionId)?.botId
+    const bot = botId === undefined ? undefined : rt.botOf(botId)
+    const session = ctx.get?.('agents')?.get?.(sessionId)?.session
+    return isLocalCliBot(bot, session)
+  }
+
+  const logicalOwnerOf = (ref) => {
+    if (ref === undefined) return undefined
+    const taskOwner = rt.taskOwners?.get(ref)
+    if (taskOwner !== undefined) return taskOwner.roomId !== undefined ? { roomId: taskOwner.roomId } : { botId: taskOwner.botId }
+    const botId = rt.chatOwners.get(ref)
+    if (botId !== undefined) return { botId }
+    const groupOwner = rt.groupOwners.get(ref)
+    if (groupOwner !== undefined) return { roomId: groupOwner.roomId }
+    const past = rt.pastOwners?.get(ref)
+    if (past !== undefined) return past.roomId !== undefined ? { roomId: past.roomId } : { botId: past.botId }
+    const bot = rt.botOf(ref)
+    if (bot !== undefined) return { botId: bot.id }
+    const room = rt.roomOf(ref)
+    if (room !== undefined) return { roomId: room.id }
+    return undefined
+  }
+
+  const ownerKeyOf = (owner) => {
+    if (owner === undefined) return undefined
+    if (owner.roomId !== undefined) return `room:${owner.roomId}`
+    if (owner.botId !== undefined) return `bot:${owner.botId}`
+    return undefined
+  }
+
+  const noteSessionAdmittedRpc = (sessionId, rpcId) => {
+    if (sessionId === undefined || rpcId === undefined) return
+    let set = admittedRpcIds.get(sessionId)
+    if (set === undefined) {
+      set = new Set()
+      admittedRpcIds.set(sessionId, set)
+    }
+    set.add(rpcId)
+    if (set.size > 400) set.delete(set.values().next().value)
+  }
+
+  const noteLogicalAdmittedRpc = (sessionId, rpcId, { durable = false } = {}) => {
+    if (rpcId === undefined) return
+    const ownerKey = ownerKeyOf(logicalOwnerOf(sessionId))
+    if (ownerKey === undefined) return
+    let logical = admittedLogicalRpcIds.get(ownerKey)
+    if (logical === undefined) {
+      logical = new Map()
+      admittedLogicalRpcIds.set(ownerKey, logical)
+    }
+    const prev = logical.get(rpcId)
+    logical.delete(rpcId)
+    logical.set(rpcId, {
+      sessionId: sessionId ?? prev?.sessionId,
+      durable: prev?.durable === true || durable === true,
+    })
+    if (logical.size > 400) logical.delete(logical.keys().next().value)
+  }
+
+  const noteAdmittedRpc = (sessionId, rpcId, opts) => {
+    noteSessionAdmittedRpc(sessionId, rpcId)
+    noteLogicalAdmittedRpc(sessionId, rpcId, opts)
+  }
+
+  const noteSendPrompted = (sessionId, rpcId) => {
+    if (sessionId === undefined || rpcId === undefined) return
+    noteLogicalAdmittedRpc(sessionId, rpcId)
+    noteSessionAdmittedRpc(sessionId, rpcId)
+  }
+
+  const collectAdmittedIdsFromEvents = (events, claimed) => {
+    const found = new Set()
+    if (!Array.isArray(events)) return found
+    const pending = { 'next-turn': [], 'next-step': [] }
+    for (const ev of events) {
+      if (ev?.type === 'turn/end') claimed?.clear()
+      if (ev?.type === 'user/message') {
+        if (ev.data?.id !== undefined) found.add(ev.data.id)
+        if (ev.data?.message?.id !== undefined) found.add(ev.data.message.id)
+        if (ev.data?.source?.rpcId !== undefined) found.add(ev.data.source.rpcId)
+      } else if (ev?.type === 'agent/inbox/spliced' && ev.data) {
+        const inbox = pending[ev.data.target]
+        if (inbox !== undefined) {
+          const start = ev.data.start
+          const removedCount = ev.data.removedCount ?? 0
+          const inserted = Array.isArray(ev.data.inserted) ? ev.data.inserted : []
+          if (Number.isSafeInteger(start) && start >= 0 && start <= inbox.length
+            && Number.isSafeInteger(removedCount) && removedCount >= 0 && start + removedCount <= inbox.length) {
+            const removed = inbox.splice(start, removedCount, ...inserted)
+            if (claimed !== undefined && inserted.length === 0 && ev.data.outcome !== 'canceled') {
+              for (const msg of removed) {
+                claimed.add(msg?.id)
+                claimed.add(msg?.source?.rpcId)
+              }
+            }
+          }
+        }
+      }
+    }
+    for (const list of [pending['next-turn'], pending['next-step']]) {
+      for (const msg of list) {
+        if (msg?.id !== undefined) found.add(msg.id)
+        if (msg?.source?.rpcId !== undefined) found.add(msg.source.rpcId)
+      }
+    }
+    return found
+  }
+
+  const hasSessionAdmission = (agent, ...ids) => {
+    const candidates = new Set(ids.filter(id => id !== undefined))
+    if (agent === undefined || candidates.size === 0) return false
+    for (const list of [agent.inbox?.nextStep ?? [], agent.inbox?.nextTurn ?? []]) {
+      if (list.some(msg => candidates.has(msg?.id) || candidates.has(msg?.source?.rpcId))) return true
+    }
+    const admitted = collectAdmittedIdsFromEvents(agent.session?.snapshotEvents?.())
+    return [...candidates].some(id => admitted.has(id))
+  }
+
+  const isAdmittedOn = (agent, rpcId) => {
+    if (rpcId === undefined || agent === undefined) return false
+    const sid = agent.id ?? agent.session?.id
+    return admittedRpcIds.get(sid)?.has(rpcId) === true || hasSessionAdmission(agent, rpcId)
+  }
+
+  const isClaimedInTurn = (agent, id) => {
+    if (id === undefined || agent?.status !== 'running') return false
+    const claimed = new Set()
+    const admitted = collectAdmittedIdsFromEvents(agent.session?.snapshotEvents?.(), claimed)
+    return claimed.has(id) && !admitted.has(id)
+  }
+
+  const waitForClaimedAdmission = (sessionId, agent, requestId, holdsRequest, timeoutMs = 5000) => {
+    if (holdsRequest()) return Promise.resolve(true)
+    if (disposed || !isClaimedInTurn(agent, requestId)) return Promise.resolve(false)
+    if (typeof ctx.on !== 'function') return Promise.resolve(false)
+    return new Promise((resolve) => {
+      let settled = false
+      let offEvent
+      let offDisposed
+      const finish = (ok) => {
+        if (settled) return
+        settled = true
+        clearTimeout(timer)
+        offEvent?.()
+        offDisposed?.()
+        resolve(ok)
+      }
+      const check = () => {
+        if (holdsRequest()) return finish(true)
+        if (disposed || !isClaimedInTurn(agent, requestId)) return finish(false)
+      }
+      const timer = setTimeout(() => finish(holdsRequest()), timeoutMs)
+      timer.unref?.()
+      offEvent = ctx.on('session/event', (evSession, ev) => {
+        if (evSession?.id !== sessionId) return
+        if (ev?.type === 'user/message' || ev?.type === 'turn/end' || ev?.type === 'agent/inbox/spliced') check()
+      })
+      offDisposed = ctx.on('agent/disposed', (ev) => {
+        const disposedAgent = ev?.agent ?? ev
+        if ((disposedAgent?.id ?? disposedAgent?.session?.id) === sessionId) finish(holdsRequest())
+      })
+      check()
+    })
+  }
+
+  const confirmSessionFlushed = async (sessionId, requestId) => {
+    if (typeof ctx.sessions?.flush !== 'function') return false
+    if (typeof sessionId !== 'string' || sessionId === '') return false
+    const agent = ctx.get?.('agents')?.get?.(sessionId)
+    const session = agent?.session ?? ctx.sessions?.get?.(sessionId)
+    if (session === undefined) return false
+    const canVerifyAdmission = requestId !== undefined && typeof session.snapshotEvents === 'function'
+    if (!canVerifyAdmission) {
+      try {
+        if ((await ctx.sessions.flush(session)) !== true) return false
+        if (requestId !== undefined) noteLogicalAdmittedRpc(sessionId, requestId, { durable: true })
+        return true
+      } catch {
+        return false
+      }
+    }
+    const hasUserMessageIn = events => events.some(
+      ev => ev?.type === 'user/message' && (
+        ev.data?.id === requestId
+        || ev.data?.message?.id === requestId
+        || ev.data?.source?.rpcId === requestId
+      ),
+    )
+    const hasUserMessageNow = () => hasUserMessageIn(session.snapshotEvents?.() ?? [])
+    try {
+      for (let pass = 0; pass < 4; pass += 1) {
+        let before = session.snapshotEvents?.() ?? []
+        let hadUserMessageBeforeFlush = hasUserMessageIn(before)
+        const hadDurableInboxBeforeFlush = !hadUserMessageBeforeFlush
+          && collectAdmittedIdsFromEvents(before).has(requestId)
+        if (!hadUserMessageBeforeFlush && !hadDurableInboxBeforeFlush) {
+          if (agent === undefined || !isClaimedInTurn(agent, requestId)) return false
+          if (!(await waitForClaimedAdmission(sessionId, agent, requestId, hasUserMessageNow))) return false
+          before = session.snapshotEvents?.() ?? []
+          hadUserMessageBeforeFlush = hasUserMessageIn(before)
+          if (!hadUserMessageBeforeFlush) return false
+        }
+        const beforeLen = before.length
+        if ((await ctx.sessions.flush(session)) !== true) return false
+        if (hadUserMessageBeforeFlush) {
+          noteLogicalAdmittedRpc(sessionId, requestId, { durable: true })
+          return true
+        }
+        const after = session.snapshotEvents?.() ?? []
+        const spliceMutatedDuringFlush = after.length < beforeLen
+          || after.slice(beforeLen).some(ev => ev?.type === 'agent/inbox/spliced')
+        if (!spliceMutatedDuringFlush && !hasUserMessageIn(after) && collectAdmittedIdsFromEvents(after).has(requestId)) {
+          noteLogicalAdmittedRpc(sessionId, requestId, { durable: true })
+          return true
+        }
+      }
+      return false
+    } catch {
+      return false
+    }
+  }
+
+  const findLiveAdmittedSession = (requestId, ownerKey) => {
+    for (const [sid, set] of admittedRpcIds) {
+      if (!set.has(requestId)) continue
+      if (ownerKey !== undefined && ownerKeyOf(logicalOwnerOf(sid)) !== ownerKey) continue
+      return sid
+    }
+    return undefined
+  }
+
+  const findAdmittedForSend = async ({ ref, refs, sessionId, requestId, callerSupplied = true, targetOnly = false } = {}) => {
+    if (requestId === undefined) return { admitted: false }
+    const owner = logicalOwnerOf(sessionId) ?? logicalOwnerOf(ref)
+    const ownerKey = ownerKeyOf(owner)
+    if (ownerKey !== undefined) {
+      const hit = admittedLogicalRpcIds.get(ownerKey)?.get(requestId)
+      if (hit !== undefined) {
+        return {
+          admitted: true,
+          sessionId: hit.sessionId ?? findLiveAdmittedSession(requestId, ownerKey),
+          durable: hit.durable === true,
+        }
+      }
+    }
+    const isImRequest = typeof requestId === 'string' && requestId.startsWith('im:')
+    if (isImRequest && !targetOnly) {
+      for (const map of admittedLogicalRpcIds.values()) {
+        const hit = map.get(requestId)
+        if (hit !== undefined) {
+          return {
+            admitted: true,
+            sessionId: hit.sessionId ?? findLiveAdmittedSession(requestId),
+            durable: hit.durable === true,
+          }
+        }
+      }
+    }
+    if (Array.isArray(refs) && refs.length > 0) {
+      for (const extraRef of refs) {
+        const extraKey = ownerKeyOf(logicalOwnerOf(extraRef))
+        if (extraKey === undefined) continue
+        const hit = admittedLogicalRpcIds.get(extraKey)?.get(requestId)
+        if (hit !== undefined) {
+          return {
+            admitted: true,
+            sessionId: hit.sessionId ?? findLiveAdmittedSession(requestId, extraKey),
+            durable: hit.durable === true,
+          }
+        }
+      }
+    }
+
+    const candidates = new Map() // sid -> { immutable: boolean }
+    const addCandidate = (sid, immutable = false) => {
+      if (typeof sid !== 'string' || sid === '') return
+      const existing = candidates.get(sid)
+      if (existing === undefined) candidates.set(sid, { immutable })
+      else if (immutable) existing.immutable = true
+    }
+    const addBotCandidates = (bot) => {
+      if (bot === undefined) return
+      addCandidate(rt.chatOf(bot.id), false)
+      for (const seg of [...(bot.segments ?? [])].reverse().slice(0, 6)) {
+        addCandidate(seg?.sessionId, true)
+      }
+    }
+    const addRoomCandidates = (room) => {
+      if (room === undefined) return
+      addCandidate(rt.sessionOfRoom?.(room), false)
+      if (Array.isArray(room?.parts)) {
+        for (const part of [...room.parts].reverse().slice(0, 4)) {
+          addCandidate(typeof part === 'string' ? part : part?.sessionId, true)
+        }
+      }
+      if (room?.segments !== null && typeof room?.segments === 'object') {
+        const segLists = Array.isArray(room.segments) ? [room.segments] : Object.values(room.segments)
+        for (const list of segLists) {
+          if (!Array.isArray(list)) continue
+          for (const seg of [...list].reverse().slice(0, 4)) {
+            addCandidate(seg?.sessionId, true)
+          }
+        }
+      }
+    }
+    addCandidate(sessionId, false)
+    if (ref !== undefined && rt.botOf(ref) === undefined && rt.roomOf(ref) === undefined) addCandidate(ref, false)
+    if (owner?.botId !== undefined) addBotCandidates(rt.botOf(owner.botId))
+    else if (owner?.roomId !== undefined) addRoomCandidates(rt.roomOf(owner.roomId))
+    if (Array.isArray(refs) && refs.length > 0) {
+      for (const extraRef of refs) {
+        const extraOwner = logicalOwnerOf(extraRef)
+        if (extraOwner?.botId !== undefined) addBotCandidates(rt.botOf(extraOwner.botId))
+        else if (extraOwner?.roomId !== undefined) addRoomCandidates(rt.roomOf(extraOwner.roomId))
+        else addCandidate(extraRef, false)
+      }
+    }
+    if (isImRequest && !targetOnly) {
+      for (const bot of Object.values(state.bots ?? {})) addBotCandidates(bot)
+      for (const room of Object.values(state.rooms ?? {})) addRoomCandidates(room)
+    }
+
+    const agents = ctx.get?.('agents')
+    const coldCandidates = []
+    for (const [sid, meta] of candidates) {
+      if (admittedRpcIds.get(sid)?.has(requestId)) {
+        noteLogicalAdmittedRpc(sid, requestId)
+        return { admitted: true, sessionId: sid, durable: false }
+      }
+      const agent = agents?.get?.(sid)
+      if (agent !== undefined) {
+        if (isAdmittedOn(agent, requestId)) {
+          noteAdmittedRpc(sid, requestId)
+          return { admitted: true, sessionId: sid, durable: false }
+        }
+        continue
+      }
+      const session = ctx.sessions?.get?.(sid)
+      if (session !== undefined) {
+        if (collectAdmittedIdsFromEvents(session.snapshotEvents?.()).has(requestId)) {
+          noteAdmittedRpc(sid, requestId)
+          return { admitted: true, sessionId: sid, durable: false }
+        }
+        continue
+      }
+      coldCandidates.push([sid, meta])
+    }
+    if (!callerSupplied || coldCandidates.length === 0) return { admitted: false }
+    let readFailure
+    for (const [sid, meta] of coldCandidates) {
+      const cached = inspectedSettledSessionRpcIds.get(sid)
+      if (cached !== undefined) {
+        if (cached.has(requestId)) {
+          noteAdmittedRpc(sid, requestId, { durable: true })
+          return { admitted: true, sessionId: sid, durable: true }
+        }
+        continue
+      }
+      const read = await rt.readSessionEvidence?.(sid, AbortSignal.timeout(HISTORY_TIMEOUT_MS))
+      if (!read || read.status === 'unavailable') return { admitted: false }
+      if (read.status === 'error') {
+        readFailure ??= read.error
+        continue
+      }
+      const foundIds = collectAdmittedIdsFromEvents(read.events)
+      if (meta.immutable && read.status === 'ok') {
+        inspectedSettledSessionRpcIds.set(sid, foundIds)
+        while (inspectedSettledSessionRpcIds.size > MAX_INSPECTED_SESSIONS) {
+          inspectedSettledSessionRpcIds.delete(inspectedSettledSessionRpcIds.keys().next().value)
+        }
+      }
+      if (foundIds.has(requestId)) {
+        noteAdmittedRpc(sid, requestId, { durable: true })
+        return { admitted: true, sessionId: sid, durable: true }
+      }
+    }
+    if (readFailure !== undefined) throw readFailure
+    return { admitted: false }
+  }
+
+  const isAdmittedForSend = async (args) => (await findAdmittedForSend(args)).admitted === true
+
+  // Read-only lookup for legacy archived `bot.tasks[]` (e.g. `read_own_chat` archive recall).
+  const taskById = (taskId) => {
+    if (typeof taskId !== 'string' || taskId === '') return undefined
+    for (const bot of Object.values(state.bots ?? {})) {
+      const task = (bot.tasks ?? []).find(item => item?.id === taskId)
+      if (task !== undefined) return { bot, task }
+    }
+    return undefined
+  }
+
+  const taskBySession = (sessionId) => {
+    if (typeof sessionId !== 'string' || sessionId === '') return undefined
+    for (const bot of Object.values(state.bots ?? {})) {
+      const task = (bot.tasks ?? []).find(
+        item => item?.sessionId === sessionId || (item?.segments ?? []).some(seg => seg?.sessionId === sessionId),
+      )
+      if (task !== undefined) return { bot, task }
+    }
+    return undefined
+  }
+
+  const forgetTaskSession = (sessionId) => {
+    if (typeof sessionId !== 'string' || sessionId === '') return
+    admittedRpcIds.delete(sessionId)
+    rt.taskOwners?.delete(sessionId)
+  }
+
+  const forgetBotTasks = (bot) => {
+    // Do NOT delete `bot.tasks` here: `roster.js:deleteBot` reads `openSessions(bot)`
+    // immediately after to archive memory, preserve `privateArchives[].sessionIds`,
+    // release sessions, and await `deleteSegmentNotes`.
+    forgetTaskSession(bot?.id)
+    forgetTaskSession(rt.chatOf?.(bot?.id))
+    for (const task of tasksOf(bot)) {
+      rt.cancelApprovals?.(task.sessionId)
+      dropReportFile(task.reportFile)
+      for (const sid of taskSessionIds(task)) forgetTaskSession(sid)
+    }
+  }
+
+  // Keep send-admission RPC tracking and group-relay discard hooks alive after retiring L3/L4.
+  ctx.on?.('agent/inbox/inserted', ({ agent, message } = {}) => {
+    if (message?.source?.rpcId !== undefined) {
+      noteAdmittedRpc(agent?.id ?? agent?.session?.id, message.source.rpcId)
+    }
+  })
+
+  ctx.on?.('agent/inbox/discarded', ({ agent, message } = {}) => {
+    const src = message?.source
+    if (src?.kind === SOURCE_KIND && src.role === 'post') {
+      rt.roomRelayDiscarded?.(src, agent?.id ?? agent?.session?.id)
+      return
+    }
+    if (src?.kind === SOURCE_KIND && src.role === 'room' && typeof src.exchangeId === 'string' && src.exchangeId !== '' && !rt.isMovingInboxMessage?.(message.id)) {
+      rt.finishLateRoomExchange?.(src.exchangeId)
+    }
+  })
+
+  ctx.on?.('session/event', (session, event) => {
+    if (event?.type === 'user/message' && event.data?.source?.rpcId !== undefined) {
+      noteAdmittedRpc(session?.id, event.data.source.rpcId)
+    }
+  })
+
+  const reportsDir = join(rt.home, 'reports')
+  const tasksOf = bot => Array.isArray(bot?.tasks) ? bot.tasks : []
+  const retiredTasks = () => Array.isArray(state.retiredTasks) ? state.retiredTasks : []
+  const retiredTaskSessionIds = bot => Array.isArray(bot?.retiredTaskSessions) ? bot.retiredTaskSessions : []
+  const taskSessionIds = (task) => {
+    const ids = []
+    if (typeof task?.sessionId === 'string' && task.sessionId !== '') ids.push(task.sessionId)
+    for (const seg of task?.segments ?? []) {
+      if (typeof seg?.sessionId === 'string' && seg.sessionId !== '') ids.push(seg.sessionId)
+    }
+    return [...new Set(ids)]
+  }
+  const ownedTaskSessionIds = (task) => {
+    const inherited = new Set((task?.inheritedSegments ?? []).map(segment => segment?.sessionId))
+    return taskSessionIds(task).filter(id => id !== task?.from && !inherited.has(id))
+  }
+  const dropReportFile = (file) => {
+    if (typeof file !== 'string' || !/^[A-Za-z0-9_-]+\.txt$/.test(file)) return true
+    if (rt.readOnly?.() !== undefined) return false
+    try {
+      rmSync(join(reportsDir, file), { force: true })
+      return true
+    } catch {
+      return false
+    }
+  }
+  const archivedTaskSessions = new Set()
+  const hasRegistryArchiveList = () => {
+    try {
+      const archived = ctx.workspaceRegistry?.archivedSessionIds
+      return archived !== undefined && archived !== null
+    } catch {
+      return false
+    }
+  }
+  const rememberArchivedTaskSession = (id) => {
+    if (typeof id !== 'string' || id === '' || hasRegistryArchiveList()) return
+    archivedTaskSessions.delete(id)
+    archivedTaskSessions.add(id)
+    if (archivedTaskSessions.size > MAX_ARCHIVED_TASK_FALLBACK) {
+      const oldest = archivedTaskSessions.values().next().value
+      if (oldest !== undefined) archivedTaskSessions.delete(oldest)
+    }
+  }
+  const sessionAlreadyArchived = (id) => {
+    try {
+      const archived = ctx.workspaceRegistry?.archivedSessionIds
+      if (archived !== undefined && archived !== null) {
+        if (archived instanceof Set) return archived.has(id)
+        if (Array.isArray(archived)) return archived.includes(id)
+        if (typeof archived[Symbol.iterator] === 'function') {
+          for (const item of archived) if (item === id) return true
+          return false
+        }
+      }
+    } catch {}
+    return archivedTaskSessions.has(id)
+  }
+  const hasLiveSessionOwner = id => rt.agentOf?.(id) !== undefined
+    || rt.chatOwners.has(id) || rt.groupOwners.has(id) || rt.roomOwners.has(id)
+  const hasSessionOwner = id => hasLiveSessionOwner(id) || rt.pastOwners.has(id)
+  const isInherited = id => Object.values(state.bots ?? {}).some(bot => tasksOf(bot).some(task =>
+    task?.from === id || task?.inheritedSegments?.some(segment => segment?.sessionId === id)))
+  // All legacy per-Bot background task sessions (task_start, fg-handoff, bot-handoff)
+  // no longer have any UI entry after #2808, so every settled legacy task session
+  // migrates its schedules back to the Bot/room chat and archives cleanly.
+  const unarchivedSettledHandoffIds = (task) => {
+    if (!task || !TERMINAL_TASK_STATUSES.has(task.status)) return []
+    return ownedTaskSessionIds(task).filter(id => !hasLiveSessionOwner(id) && !isInherited(id) && !sessionAlreadyArchived(id))
+  }
+  const retirementTarget = ({ botId, roomId }) => {
+    if (rt.botOf(botId) === undefined) return undefined
+    if (roomId === undefined) return rt.chatOf(botId)
+    const room = rt.roomOf(roomId)
+    return room?.members?.includes(botId) ? room.sessions?.[botId] : undefined
+  }
+  const cleanPrunedSession = (id) => {
+    for (const entries of [state.closedCards, state.closedCardSeqs, state.exchangeTurns, state.questions, state.views, state.switching]) {
+      if (entries !== undefined) delete entries[id]
+    }
+    admittedRpcIds.delete(id)
+    rt.renewMemory?.(id)
+    rt.forgetSessionParts?.(id)
+    rt.forgetSessionTurn?.(id)
+    rt.forgetSessionModel?.(id)
+    rt.releaseSession?.(id, { reason: 'task-pruned' })
+    return rt.deleteSegmentNotes?.([id])
+  }
+  const sessionBusy = (id) => {
+    const agent = ctx.get?.('agents')?.get?.(id)
+    return agent?.status === 'running' || rt.live?.get?.(id)?.turn !== undefined
+      || rt.hasPendingRecovery?.(id) === true || rt.isSwitchingPart?.(id) === true
+      || state.switching?.[id] !== undefined || (rt.runningJobs?.(id)?.length ?? 0) > 0
+  }
+
+  function pruneSettledTasks(bot, keepSessions = new Set()) {
+    const settled = tasksOf(bot).filter(task => task && TERMINAL_TASK_STATUSES.has(task.status))
+    const excess = settled.length - MAX_SETTLED_TASKS
+    if (excess <= 0) return []
+    const dropped = new Set()
+    for (const task of settled.slice(0, excess)) {
+      const ids = taskSessionIds(task)
+      if (ids.some(id => keepSessions.has(id) || sessionBusy(id))) continue
+      state.retiredTasks = [...retiredTasks(), { botId: bot.id, roomId: task.roomId, sessionIds: ownedTaskSessionIds(task), reportFile: task.reportFile }]
+      bot.retiredTaskSessions = [...new Set([...retiredTaskSessionIds(bot), ...ids])]
+      dropped.add(task)
+    }
+    if (dropped.size > 0) bot.tasks = tasksOf(bot).filter(task => !dropped.has(task))
+    return [...dropped]
+  }
+
+  let retirement = Promise.resolve()
+  let retirementStopped = false
+  let retirementRetryTimer
+  let retirementRetryDelay = 1000
+  const writeAccess = () => retirementStopped || rt.readOnly?.() !== undefined ? undefined : rt.teamWriteAccess?.()
+  const ownsRetirement = () => writeAccess() === 'locked'
+  const resetRetirementRetry = () => {
+    clearTimeout(retirementRetryTimer)
+    retirementRetryTimer = undefined
+    retirementRetryDelay = 1000
+  }
+  const retryRetirement = () => {
+    if (retirementRetryTimer !== undefined || !ownsRetirement()) return
+    retirementRetryTimer = setTimeout(() => {
+      retirementRetryTimer = undefined
+      if (ownsRetirement()) void retireTasks()
+    }, retirementRetryDelay)
+    retirementRetryTimer.unref?.()
+    retirementRetryDelay = Math.min(retirementRetryDelay * 2, 15_000)
+  }
+  const stopRetiringTasks = () => {
+    retirementStopped = true
+    resetRetirementRetry()
+    return retirement
+  }
+  async function updateRetirement(entry, next) {
+    const before = retiredTasks()
+    const after = before.flatMap(item => item === entry ? (next === undefined ? [] : [next]) : [item])
+    state.retiredTasks = after
+    try {
+      await rt.save({ required: true })
+    } catch (error) {
+      if (state.retiredTasks === after) state.retiredTasks = before
+      throw error
+    }
+  }
+
+  // Safely archives legacy pruned/settled task sessions on upgrade, moving any schedules
+  // attached to retired task sessions back to the Bot's foreground chat before archiving.
+  function retireTasks(bots = [], keepSessions = new Set()) {
+    retirement = retirement.then(async () => {
+      const access = writeAccess()
+      if (access === undefined) return
+      const pruned = bots.filter(bot => rt.botOf(bot.id) === bot)
+        .flatMap(bot => pruneSettledTasks(bot, keepSessions))
+      const pending = retiredTasks().slice()
+      const unarchivedHandoffs = access === 'locked'
+        ? Object.values(state.bots ?? {}).flatMap(bot => tasksOf(bot).flatMap((task) => {
+            const ids = unarchivedSettledHandoffIds(task)
+            return ids.length > 0 ? [{ bot, task, sessionIds: ids }] : []
+          }))
+        : []
+      if (pruned.length === 0 && (access !== 'locked' || (pending.length === 0 && unarchivedHandoffs.length === 0))) return
+      await rt.save({ required: true })
+      if (access !== 'locked') return
+      let retry = false
+      for (const entry of pending) {
+        const current = () => ownsRetirement() && retiredTasks().includes(entry)
+        if (!current()) return
+        const remaining = []
+        for (const id of entry.sessionIds ?? []) {
+          if (!current()) return
+          if (hasSessionOwner(id)) continue
+          if (keepSessions.has(id) || sessionBusy(id) || isInherited(id)) {
+            remaining.push(id)
+            continue
+          }
+          try {
+            const target = retirementTarget(entry)
+            if (target !== undefined) await rt.moveSchedules?.(id, target)
+            if (!current()) return
+            if (hasSessionOwner(id)) continue
+            if (sessionBusy(id) || isInherited(id) || retirementTarget(entry) !== target) {
+              remaining.push(id)
+              continue
+            }
+            if (!sessionAlreadyArchived(id)) {
+              await ctx.workspaceRegistry?.archiveSession?.(id)
+              rememberArchivedTaskSession(id)
+            }
+          } catch (error) {
+            if (error?.name !== 'WorkspaceUnknownSessionError' || error.sessionId !== id) {
+              remaining.push(id)
+              if (error?.code !== 'schedule/pending') {
+                rt.warn?.('ds-bot: task Session %s not archived yet: %s', id, error)
+                retry = true
+              }
+              continue
+            }
+            rememberArchivedTaskSession(id)
+          }
+          if (!current()) return
+          if (!hasSessionOwner(id)) await cleanPrunedSession(id)
+        }
+        if (!current()) return
+        if (remaining.length > 0 && remaining.length === (entry.sessionIds ?? []).length) continue
+        let completed = entry
+        if ((entry.sessionIds ?? []).length > 0) {
+          completed = { ...entry, sessionIds: remaining }
+          await updateRetirement(entry, completed)
+        }
+        if (remaining.length > 0 || !ownsRetirement() || !retiredTasks().includes(completed)) continue
+        if (dropReportFile(completed.reportFile)) await updateRetirement(completed, undefined)
+      }
+      for (const { bot, task, sessionIds } of unarchivedHandoffs) {
+        if (!ownsRetirement()) return
+        if (rt.botOf(bot.id) !== bot || !tasksOf(bot).includes(task)) continue
+        for (const id of sessionIds) {
+          if (!ownsRetirement()) return
+          if (hasLiveSessionOwner(id) || sessionAlreadyArchived(id)) continue
+          if (keepSessions.has(id) || sessionBusy(id)) continue
+          try {
+            const target = retirementTarget({ botId: bot.id, roomId: task.roomId })
+            if (target !== undefined && target !== id) await rt.moveSchedules?.(id, target)
+            if (!ownsRetirement()) return
+            if (hasLiveSessionOwner(id) || sessionAlreadyArchived(id)) continue
+            if (keepSessions.has(id) || sessionBusy(id) || retirementTarget({ botId: bot.id, roomId: task.roomId }) !== target) continue
+            await ctx.workspaceRegistry?.archiveSession?.(id)
+            rememberArchivedTaskSession(id)
+            rt.releaseSession?.(id, { reason: 'task-archived' })
+          } catch (error) {
+            if (error?.name === 'WorkspaceUnknownSessionError' && error.sessionId === id) {
+              rememberArchivedTaskSession(id)
+              rt.releaseSession?.(id, { reason: 'task-archived' })
+              continue
+            }
+            if (error?.code !== 'schedule/pending') {
+              rt.warn?.('ds-bot: task Session %s not archived yet: %s', id, error)
+              retry = true
+            }
+          }
+        }
+      }
+      if (retry) retryRetirement()
+      else resetRetirementRetry()
+    }).catch((error) => {
+      if (ownsRetirement()) rt.warn?.('ds-bot: task retirement failed: %s', error)
+    })
+    return retirement
+  }
+
+  // Safe upgrade migration: cleanly archive/close any legacy active `bot.tasks[]` in
+  // `state.json` and any legacy non-terminal `task:*` works in `coordination.sqlite`
+  // left behind by v0.3.9–v0.4.3, without losing archived session history or failing boot.
+  async function reconcileTasksAfterRestart(keepSessions = new Set()) {
+    if (rt.readOnly?.() !== undefined || rt.coordDbError?.() != null) {
+      return { retiredStateTasks: 0, retiredCoordWorks: 0 }
+    }
+    const now = Date.now()
+    let retiredStateTasks = 0
+    const legacyTaskIds = new Set()
+    const legacyTaskSessionIds = new Set()
+    // Build the set of real non-task live sessions (Bot foreground chats + Room/group sessions)
+    // WITHOUT consulting `rt.chatOwners` / `rt.taskOwners`, because `store.js:indexSessions()`
+    // pre-indexes active legacy `bot.tasks[]` into `chatOwners`/`taskOwners` at startup.
+    const liveNonTaskSessions = new Set()
+    for (const bot of Object.values(state.bots ?? {})) {
+      // Only the Bot's current foreground session (`rt.chatOf(bot.id)`) is live.
+      // Never add `bot.id` unconditionally: a Bot's initial session ID equals `bot.id`,
+      // and after a legacy `fg-handoff` or rollover `bot.id` may belong to a retired task.
+      const chatId = rt.chatOf?.(bot?.id)
+      if (typeof chatId === 'string' && chatId !== '') liveNonTaskSessions.add(chatId)
+    }
+    for (const room of Object.values(state.rooms ?? {})) {
+      const roomSid = rt.sessionOfRoom?.(room)
+      if (typeof roomSid === 'string' && roomSid !== '') liveNonTaskSessions.add(roomSid)
+      for (const sid of Object.values(room?.sessions ?? {})) {
+        if (typeof sid === 'string' && sid !== '') liveNonTaskSessions.add(sid)
+      }
+    }
+    const botsWithTasks = []
+    for (const bot of Object.values(state.bots ?? {})) {
+      if (!Array.isArray(bot.tasks) || bot.tasks.length === 0) continue
+      botsWithTasks.push(bot)
+      for (const task of bot.tasks) {
+        if (typeof task?.id === 'string' && task.id !== '') legacyTaskIds.add(task.id)
+        const owned = ownedTaskSessionIds(task).filter(sid => !liveNonTaskSessions.has(sid) && !isInherited(sid))
+        for (const sid of owned) legacyTaskSessionIds.add(sid)
+        if (!task || TERMINAL_TASK_STATUSES.has(task.status)) continue
+        task.status = 'stopped'
+        task.retired = true
+        task.finishedAt ??= now
+        task.updatedAt = now
+        task.summary ??= 'Archived on upgrade: per-Bot background task sessions were retired.'
+        retiredStateTasks += 1
+        const roomMeta = typeof task.roomId === 'string' && task.roomId !== '' ? { roomId: task.roomId } : {}
+        for (const sid of owned) {
+          rt.chatOwners?.delete(sid)
+          rt.taskOwners?.delete(sid)
+          rt.pastOwners?.set(sid, { botId: bot.id, ...roomMeta })
+        }
+      }
+    }
+    if (Array.isArray(state.pendingHandoffInputs) && state.pendingHandoffInputs.length > 0) {
+      delete state.pendingHandoffInputs
+      retiredStateTasks += 1
+    }
+
+    let retiredCoordWorks = 0
+    let shouldKickScheduler = false
+    const coordDb = typeof rt.existingCoordDb === 'function' ? rt.existingCoordDb() : rt.coordDb
+    if (coordDb && !coordDb.readonly && !coordDb.isClosed?.()) {
+      try {
+        // Scan ALL active works (`limit: null`) so large settled histories never truncate migration.
+        // Retire ONLY legacy per-Bot background task works (`task:*`) and legacy `bot-handoff`
+        // delegations bound to retired task IDs/sessions (`apiMeta.taskId`, `meta.taskId`, or
+        // owned retired task sessionId). Never match `logicalAddress` alone because live multi-Bot
+        // delegations also use `task:<exchangeId>` logical addresses.
+        const activeWorks = coordDb.listWorks({ activeOnly: true, limit: null })
+        for (const w of activeWorks) {
+          if (!w || ['done', 'failed', 'stopped'].includes(w.status)) continue
+          const isLegacyTaskWork = w.workId.startsWith('task:')
+          const targetChat = rt.chatOf?.(w.botId)
+          const linkedTaskId = typeof w.apiMeta?.taskId === 'string'
+            ? w.apiMeta.taskId
+            : (typeof w.meta?.taskId === 'string' ? w.meta.taskId : undefined)
+          const boundToRetiredTaskSession = (linkedTaskId !== undefined && legacyTaskIds.has(linkedTaskId) && w.sessionId !== targetChat)
+            || (typeof w.sessionId === 'string' && legacyTaskSessionIds.has(w.sessionId))
+          const isLegacyHandoffWork = !isLegacyTaskWork && boundToRetiredTaskSession
+          if (!isLegacyTaskWork && !isLegacyHandoffWork) continue
+
+          if (isLegacyTaskWork) {
+            const res = coordDb.stopWork(w.workId, {
+              reason: 'Per-Bot background task sessions were retired on upgrade',
+              cascadeChildren: true,
+              notifyParents: false,
+            })
+            if (res?.settled) retiredCoordWorks += 1
+            continue
+          }
+
+          // Legacy `bot-handoff` delegation: if it was still queued with zero deliveries to the
+          // retired task session, rebind it directly to the Bot's foreground chat so it still runs,
+          // and clear `apiMeta.taskId` so repeated startup reconciliations are idempotent.
+          // Otherwise settle it cleanly with `notifyParents: true` so waiting caller Bots wake up.
+          const unconsumedQueued = w.status === 'queued'
+            && (w.lastDeliveredSeq ?? 0) === 0
+            && (w.lastConsumedSeq ?? 0) === 0
+            && !w.activeDeliveryKey
+          if (unconsumedQueued && typeof targetChat === 'string' && targetChat !== '' && targetChat !== w.sessionId) {
+            const rebound = coordDb.rebindSession?.(w.workId, targetChat, { enqueue: true, reason: 'legacy_bot_handoff_retired' })
+            if (rebound !== undefined) {
+              if (w.apiMeta?.taskId !== undefined) {
+                coordDb.updateApiMeta?.(w.workId, { taskId: undefined, origin: 'rebound-from-bot-handoff' })
+              }
+              retiredCoordWorks += 1
+              shouldKickScheduler = true
+              continue
+            }
+          }
+          const senderName = rt.botOf?.(w.botId)?.name ?? 'The other Bot'
+          const tag = w.workRef ? ` #${w.workRef}` : ''
+          const summaryText = 'Background handoff task session was retired on upgrade.'
+          const res = coordDb.stopWork(w.workId, {
+            reason: summaryText,
+            cascadeChildren: true,
+            notifyParents: true,
+            summary: summaryText,
+            resultMeta: {
+              role: 'reply',
+              replyTo: w.workId,
+              ...(w.workRef ? { workRef: w.workRef } : {}),
+              senderName,
+              renderedText: `[Work${tag} stopped · ${senderName}]\n${summaryText}`,
+              source: {
+                replyTo: w.workId,
+                ...(w.workRef ? { workRef: w.workRef } : {}),
+                senderName,
+              },
+            },
+          })
+          if (res?.settled) {
+            retiredCoordWorks += 1
+            if ((res.wokenParents?.length ?? 0) > 0 || (res.wokenAskers?.length ?? 0) > 0) {
+              shouldKickScheduler = true
+            }
+          }
+        }
+      } catch (error) {
+        rt.warn?.('ds-bot: retiring legacy task works on startup failed: %s', error?.message ?? error)
+      }
+    }
+
+    if (retiredStateTasks > 0) {
+      try { await rt.save?.() } catch {}
+    }
+    if (botsWithTasks.length > 0 || retiredTasks().length > 0) {
+      await retireTasks(botsWithTasks, keepSessions)
+    }
+    if (shouldKickScheduler) rt.kickScheduler?.()
+    return { retiredStateTasks, retiredCoordWorks }
+  }
+
+  Object.assign(rt, {
+    startTask: async () => { throw retiredError() },
+    canMoveForeground: () => false,
+    canBackgroundView: () => ({}),
+    mustIsolateHiddenWork: () => false,
+    shouldSpawnPeerTask: () => false,
+    shouldMoveForeground: () => false,
+    isLocalCliSession,
+    isAdmittedOn,
+    findAdmittedForSend,
+    isAdmittedForSend,
+    confirmSessionFlushed,
+    noteAdmittedRpc,
+    noteSendPrompted,
+    isHandingOff: () => false,
+    isTaskSettling: () => false,
+    consumeEmptyTaskWake: () => false,
+    guardTaskInputPreStep: undefined,
+    handoffForeground: async () => { throw retiredError('Moving a live turn to a background task has been retired. Queue your message or delegate to another Bot.') },
+    moveForegroundToBackground: async () => { throw retiredError('Moving a live turn to a background task has been retired. Queue your message or delegate to another Bot.') },
+    spawnBotHandoffTask: async () => { throw retiredError() },
+    stopTask: async () => false,
+    stopAllTasksOfBot: async () => {},
+    hasRoomTasks: () => false,
+    activeRoomTasks: () => [],
+    stopMemberRoomTasks: async () => {},
+    stopRoomTasks: async () => {},
+    deliverToTask: async () => { throw retiredError() },
+    taskViewOf: () => [],
+    taskById,
+    taskBySession,
+    taskStatusOf: () => undefined,
+    forgetBotTasks,
+    reconcileEndedTask: async () => false,
+    reconcileTasksAfterRestart,
+    retireTasks,
+    stopRetiringTasks,
+    retireSettledTasksAfterIdle: () => {},
+    onTaskEvent: () => () => {},
+  })
+}
